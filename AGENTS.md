@@ -252,6 +252,14 @@ changing behaviour.
 
 ## 14. Stay on the sanctioned Mistral path
 
+> **Fork exception (`wiechapeter/pi-mistral-bridge`, branch `patched-vibe`).**
+> ADR-0017's patched-Vibe mode drives a Vibe patched behind env switches. This
+> departs from the "never patch Vibe's Python code" rule below, and only this
+> fork carries it. The bridge still talks to Vibe only through ACP and its env
+> layer, still bills through `vibe-acp`, and never writes Vibe's files. Without
+> `"patchedVibe": true` every rule here applies unchanged. A branch proposed
+> upstream must not carry ADR-0017 or its code.
+
 The project exists because Mistral counts usage from third-party harnesses
 against the small API allowance from 2026-12-01, while stating that *"the use
 of Mistral harnesses via ACP with third-party tools is accepted"* (ADR-0001).

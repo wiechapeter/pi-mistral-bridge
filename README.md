@@ -338,6 +338,14 @@ Gates before every commit: `npm run typecheck`, `npm run lint`,
 `npm run format:check`, `npx vitest run`, `npm run test:coverage`,
 `npm run build`, `npm run secret-scan`.
 
+## Version history (fork)
+
+Upstream's releases are in [CHANGELOG.md](CHANGELOG.md); git log has the details.
+
+| Version | Date | What changed |
+| --- | --- | --- |
+| 0.2.0-fork.1 | 2026-12-02 | Fork of upstream `main` 2b13a0a: upstream PR #28 (context reading), thinking levels (ADR-0015), tool guide (ADR-0016), patched-Vibe mode (ADR-0017). |
+
 ## Acknowledgments
 
 Modelled on [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge)
