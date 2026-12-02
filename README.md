@@ -344,6 +344,7 @@ Upstream's releases are in [CHANGELOG.md](CHANGELOG.md); git log has the details
 
 | Version | Date | What changed |
 | --- | --- | --- |
+| 0.2.0-fork.2 | 2026-12-02 | Upstream PR #28 extended: `input`, `output` and `cacheRead` carry per-call spend, not Vibe's session totals, so Pi's overflow check no longer compacts a healthy context (ADR-0014). |
 | 0.2.0-fork.1 | 2026-12-02 | Fork of upstream `main` 2b13a0a: upstream PR #28 (context reading), thinking levels (ADR-0015), tool guide (ADR-0016), patched-Vibe mode (ADR-0017). |
 
 ## Acknowledgments
