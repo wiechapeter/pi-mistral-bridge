@@ -77,6 +77,7 @@ describe('config defaults', () => {
       discoveryTimeoutMs: 30_000,
       startupDiscoveryTimeoutMs: 10_000,
       modelRefreshIntervalMs: 1_800_000,
+      patchedVibe: false,
     });
   });
 

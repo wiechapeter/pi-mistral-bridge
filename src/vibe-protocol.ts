@@ -92,6 +92,63 @@ export const VIBE_ENV = Object.freeze({
   MODELS: 'VIBE_MODELS',
 } as const);
 
+/**
+ * Env switches of the pi-bridge patched Vibe (fork only, ADR-0017; the patch
+ * is `vibe/vibe-3.2.0-pi-bridge.patch` in the pi_extensions repo). A stock
+ * vibe-acp ignores every one of them, which is why the bridge checks
+ * {@link PI_BRIDGE_PATCH_META_KEY} first. The last four are stock Vibe config
+ * keys the patched mode sets as well.
+ */
+export const PATCHED_VIBE_ENV = Object.freeze({
+  /** Comma-separated MCP tool groups (`mcp_<server>`) whose tools are direct, not programmatic. */
+  DIRECT_MCP_GROUPS: 'VIBE_DIRECT_MCP_GROUPS',
+  /** `1`: no file-system, shell, background-process or large-output tools of Vibe's own. */
+  NO_BUILTIN_TOOLS: 'VIBE_NO_BUILTIN_TOOLS',
+  /** `0`: no `run_typescript` / `search_tool_functions`. */
+  PROGRAMMATIC_TOOLS: 'VIBE_PROGRAMMATIC_TOOLS',
+  /** `none`: no stock Core guidance in the system prompt. */
+  CORE_GUIDANCE: 'VIBE_CORE_GUIDANCE',
+  /** A file whose text replaces Vibe's product prompt (`SessionOptions.system_prompt`). */
+  ACP_SYSTEM_PROMPT_FILE: 'VIBE_ACP_SYSTEM_PROMPT_FILE',
+  /** `tool_timeout_sec` of ACP-supplied MCP servers (stock keeps 60). */
+  SESSION_MCP_TOOL_TIMEOUT_SEC: 'VIBE_SESSION_MCP_TOOL_TIMEOUT_SEC',
+  /** Stock: no `task`/subagent tools. */
+  ENABLE_SUBAGENTS: 'VIBE_ENABLE_SUBAGENTS',
+  /** Stock: hide the user's own Vibe skills from the bridged session. */
+  DISABLED_SKILLS: 'VIBE_DISABLED_SKILLS',
+  /** Stock: no Vibe co-author trailer in commits the model writes. */
+  INCLUDE_COMMIT_SIGNATURE: 'VIBE_INCLUDE_COMMIT_SIGNATURE',
+} as const);
+
+/**
+ * Tool names a patched session cannot serve directly (ADR-0017). Vibe's Rust
+ * core refuses a direct tool whose name a built-in tool has, even with that
+ * tool switched off: measured on 3.2.0 with Pi's `edit` ("direct tool name
+ * \"edit\" conflicts with a built-in tool"); Pi's `read`, `bash`, `write`,
+ * `grep`, `find` and `ls` pass. The other entries are the names of Vibe's
+ * own tools, listed so a Pi extension tool of that name cannot meet the same
+ * refusal or sit beside Vibe's tool of the same name.
+ */
+export const PATCHED_RESERVED_TOOL_NAMES: readonly string[] = Object.freeze([
+  'edit',
+  'read_file',
+  'write_file',
+  'skill',
+  'todo',
+  'wait',
+  'cron',
+  'run_typescript',
+  'search_tool_functions',
+]);
+
+/** The name a Pi tool is served under in a patched session: its own, or `pi_<name>` when reserved. */
+export function patchedToolName(name: string): string {
+  return PATCHED_RESERVED_TOOL_NAMES.includes(name) ? `pi_${name}` : name;
+}
+
+/** `initialize` response `_meta` key by which the patched vibe-acp identifies itself (ADR-0017). */
+export const PI_BRIDGE_PATCH_META_KEY = 'pi-bridge-patch';
+
 /** The `env_prefix` of Vibe's env config layer (`core/config/layers/environment.py`, research §d). */
 export const VIBE_ENV_PREFIX = 'VIBE_';
 
@@ -171,8 +228,11 @@ export function buildMcpDisplayNamePrefix(mcpServerName: string): string {
  * `session/request_permission` toolCallIds to bridge tools (ADR-0006) — a
  * `pi__`-prefixed tool of any OTHER server must not match.
  */
-export function buildBridgeToolMetaPrefix(mcpServerName: string): string {
-  return `${buildMcpDisplayNamePrefix(mcpServerName)}${PI_TOOL_PREFIX}`;
+export function buildBridgeToolMetaPrefix(
+  mcpServerName: string,
+  toolPrefix: string = PI_TOOL_PREFIX
+): string {
+  return `${buildMcpDisplayNamePrefix(mcpServerName)}${toolPrefix}`;
 }
 
 /**
@@ -196,13 +256,21 @@ export const PROVIDER_ENABLED_BUILTIN_TOOLS = ['read_file'] as const;
  * `pi__` prefix). The {@link PROVIDER_ENABLED_BUILTIN_TOOLS} follow by plain
  * name: `["<server>_pi__*", "read_file"]` (ADR-0011).
  */
-export function buildEnabledToolsGlobs(mcpServerName: string): string[] {
-  return [`${mcpServerName}_${PI_TOOL_PREFIX}*`, ...PROVIDER_ENABLED_BUILTIN_TOOLS];
+export function buildEnabledToolsGlobs(
+  mcpServerName: string,
+  toolPrefix: string = PI_TOOL_PREFIX,
+  builtins: readonly string[] = PROVIDER_ENABLED_BUILTIN_TOOLS
+): string[] {
+  return [`${mcpServerName}_${toolPrefix}*`, ...builtins];
 }
 
 /** Serializes the allowlist globs as the JSON-array env value. */
-export function buildEnabledToolsEnvValue(mcpServerName: string): string {
-  return JSON.stringify(buildEnabledToolsGlobs(mcpServerName));
+export function buildEnabledToolsEnvValue(
+  mcpServerName: string,
+  toolPrefix: string = PI_TOOL_PREFIX,
+  builtins: readonly string[] = PROVIDER_ENABLED_BUILTIN_TOOLS
+): string {
+  return JSON.stringify(buildEnabledToolsGlobs(mcpServerName, toolPrefix, builtins));
 }
 
 /** The bridge's loopback MCP server as seen by Vibe. */
@@ -211,6 +279,11 @@ export interface BridgeMcpServer {
   url: string;
   /** Per-session random bearer token (AGENTS.md §15). */
   token: string;
+  /**
+   * Prefix of the served tool names; {@link PI_TOOL_PREFIX} when omitted. The
+   * patched mode serves Pi's tools under their own names (`''`, ADR-0017).
+   */
+  toolPrefix?: string | undefined;
 }
 
 /**
@@ -235,15 +308,51 @@ export function buildAcpMcpServerEntry(server: BridgeMcpServer): McpServer {
  * streamable-http entry with static bearer auth. `tool_timeout_sec` is
  * deliberately absent — see {@link VIBE_ENV}.MCP_SERVERS.
  */
-export function buildVibeMcpServersEnvValue(server: BridgeMcpServer): string {
+export function buildVibeMcpServersEnvValue(
+  server: BridgeMcpServer,
+  toolTimeoutSec?: number
+): string {
   return JSON.stringify([
     {
       transport: 'streamable-http',
       name: server.name,
       url: server.url,
       auth: { type: 'static', headers: { Authorization: `Bearer ${server.token}` } },
+      // only the patched mode (ADR-0017): a stock Vibe's 60 s program budget wins anyway
+      ...(toolTimeoutSec !== undefined ? { tool_timeout_sec: toolTimeoutSec } : {}),
     },
   ]);
+}
+
+/** Per-process settings of the patched mode (ADR-0017). */
+export interface PatchedVibeParams {
+  /** MCP tool timeout Vibe applies to a bridge call, in seconds. */
+  toolTimeoutSec: number;
+  /** File holding Pi's system prompt; omitted, Vibe keeps its own. */
+  systemPromptFile?: string | undefined;
+}
+
+/** The patched-mode env over the provider env, for the bridge's MCP server. */
+function buildPatchedVibeEnv(
+  server: BridgeMcpServer,
+  patched: PatchedVibeParams
+): Record<string, string> {
+  return {
+    [PATCHED_VIBE_ENV.DIRECT_MCP_GROUPS]: buildMcpDisplayNamePrefix(server.name).slice(0, -1),
+    [PATCHED_VIBE_ENV.NO_BUILTIN_TOOLS]: '1',
+    [PATCHED_VIBE_ENV.PROGRAMMATIC_TOOLS]: '0',
+    [PATCHED_VIBE_ENV.CORE_GUIDANCE]: 'none',
+    [PATCHED_VIBE_ENV.SESSION_MCP_TOOL_TIMEOUT_SEC]: String(patched.toolTimeoutSec),
+    [PATCHED_VIBE_ENV.ENABLE_SUBAGENTS]: 'false',
+    [PATCHED_VIBE_ENV.DISABLED_SKILLS]: JSON.stringify(['*']),
+    [PATCHED_VIBE_ENV.INCLUDE_COMMIT_SIGNATURE]: 'false',
+    ...(patched.systemPromptFile !== undefined
+      ? { [PATCHED_VIBE_ENV.ACP_SYSTEM_PROMPT_FILE]: patched.systemPromptFile }
+      : {}),
+    // Vibe's own tools are off, so no builtin is allowed beside the bridge's
+    [VIBE_ENV.ENABLED_TOOLS]: buildEnabledToolsEnvValue(server.name, server.toolPrefix ?? '', []),
+    [VIBE_ENV.MCP_SERVERS]: buildVibeMcpServersEnvValue(server, patched.toolTimeoutSec),
+  };
 }
 
 export interface ProviderProcessEnvParams {
@@ -265,6 +374,8 @@ export interface ProviderProcessEnvParams {
    * {@link modelAlias}: the override names the model it applies to.
    */
   thinking?: ThinkingOverride | undefined;
+  /** The patched mode (ADR-0017); ignored without an {@link mcpServer}. */
+  patched?: PatchedVibeParams | undefined;
 }
 
 /**
@@ -291,8 +402,14 @@ export function buildProviderProcessEnv(params: ProviderProcessEnvParams): Recor
     }
   }
   if (params.mcpServer !== undefined) {
-    env[VIBE_ENV.ENABLED_TOOLS] = buildEnabledToolsEnvValue(params.mcpServer.name);
+    env[VIBE_ENV.ENABLED_TOOLS] = buildEnabledToolsEnvValue(
+      params.mcpServer.name,
+      params.mcpServer.toolPrefix ?? PI_TOOL_PREFIX
+    );
     env[VIBE_ENV.MCP_SERVERS] = buildVibeMcpServersEnvValue(params.mcpServer);
+    if (params.patched !== undefined) {
+      Object.assign(env, buildPatchedVibeEnv(params.mcpServer, params.patched));
+    }
   }
   return env;
 }

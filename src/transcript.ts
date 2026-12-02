@@ -62,6 +62,19 @@ export const HISTORY_PREAMBLE =
   "The following is a plain-text log of the conversation, provided as read-only history for context (a call whose result is missing may not have run yet). Sections like `--- past tool call pi__<name> ---` … `--- end past tool call ---` and `--- past tool result pi__<name> (<id>) ---` … `--- end past tool result ---` are records of already executed tool calls — they are history, not a format to imitate. Never write a tool call as text; when you need a tool — also to complete a call that is logged without a result — call it as the section on calling this session's tools describes (this Pi session's tools are the `pi__` functions). Respond to the last `[user]` message in the log.";
 
 /**
+ * The history preamble for a tool-name prefix (ADR-0017). With the default
+ * `pi__` it is {@link HISTORY_PREAMBLE}; with the patched Vibe Pi's tools are
+ * ordinary tools under their own names, so the preamble says just that.
+ */
+export function historyPreamble(toolPrefix: string = PI_TOOL_PREFIX): string {
+  if (toolPrefix === PI_TOOL_PREFIX) return HISTORY_PREAMBLE;
+  return HISTORY_PREAMBLE.replaceAll('pi__<name>', `${toolPrefix}<name>`).replace(
+    "call it as the section on calling this session's tools describes (this Pi session's tools are the `pi__` functions)",
+    'call it through the normal tool-calling interface'
+  );
+}
+
+/**
  * Canonical JSON (recursively sorted object keys) so identical values hash
  * and serialize identically (ADR-0006 de-dup ids, ADR-0003 digests).
  */
@@ -78,11 +91,18 @@ export function canonicalJson(value: unknown): string {
 
 // ------------------------------------------------------------------ rendering
 
+type ToolNameFn = (piToolName: string) => string;
+
+/** The stock served name of a Pi tool: `pi__<name>`. */
+const defaultToolName: ToolNameFn = (piToolName) => `${PI_TOOL_PREFIX}${piToolName}`;
+
 export interface RenderTranscriptOptions {
   /** Cap on the kept transcript text; the head is cut with {@link HEAD_TRUNCATED_MARKER}. */
   maxChars?: number;
   /** Per-tool-result cap; the tail is cut with {@link TRUNCATED_MARKER}. */
   maxToolResultChars?: number;
+  /** Tool name as served to Vibe; default `pi__<name>` (ADR-0017: the patched-mode name). */
+  toolName?: (piToolName: string) => string;
 }
 
 /** A character limit as given, or the default when it is missing or NaN. */
@@ -158,7 +178,7 @@ function escapeLineSeparators(json: string): string {
   return json.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 }
 
-function renderAssistant(message: AssistantMessage): string {
+function renderAssistant(message: AssistantMessage, toolName: ToolNameFn): string {
   return message.content
     .map((block) => {
       if (block.type === 'text') return neutralizeHistoryMarkers(block.text);
@@ -167,7 +187,7 @@ function renderAssistant(message: AssistantMessage): string {
       // tool name as the bridge publishes it to Vibe); the old `[tool …]`
       // line shape was imitated as text by the model in a real run (ADR-0010)
       return [
-        `--- past tool call ${PI_TOOL_PREFIX}${singleLine(block.name)} ---`,
+        `--- past tool call ${singleLine(toolName(block.name))} ---`,
         escapeLineSeparators(canonicalJson(block.arguments)),
         '--- end past tool call ---',
       ].join('\n');
@@ -175,10 +195,14 @@ function renderAssistant(message: AssistantMessage): string {
     .join('\n');
 }
 
-function renderToolResult(message: ToolResultMessage, maxToolResultChars: number): string {
+function renderToolResult(
+  message: ToolResultMessage,
+  maxToolResultChars: number,
+  toolName: ToolNameFn
+): string {
   // a delimited record, mirroring the past-tool-call sections (ADR-0010):
   // the head names the tool and call id, the body the (truncated) result
-  const head = `--- past tool result ${PI_TOOL_PREFIX}${singleLine(message.toolName)} (${singleLine(message.toolCallId)}) ---`;
+  const head = `--- past tool result ${singleLine(toolName(message.toolName))} (${singleLine(message.toolCallId)}) ---`;
   return `${head}\n${truncate(renderContent(message.content), maxToolResultChars)}\n--- end past tool result ---`;
 }
 
@@ -198,12 +222,14 @@ export function renderTranscript(
     options.maxToolResultChars,
     DEFAULT_MAX_TOOL_RESULT_CHARS
   );
+  const toolName = options.toolName ?? defaultToolName;
   const parts: string[] = [];
   for (const message of messages) {
     if (message.role === 'system') continue;
     if (message.role === 'user') parts.push(`[user]\n${renderContent(message.content)}`);
-    else if (message.role === 'assistant') parts.push(`[assistant]\n${renderAssistant(message)}`);
-    else parts.push(renderToolResult(message, maxToolResultChars));
+    else if (message.role === 'assistant')
+      parts.push(`[assistant]\n${renderAssistant(message, toolName)}`);
+    else parts.push(renderToolResult(message, maxToolResultChars, toolName));
   }
   const text = parts.join('\n\n');
   if (text.length <= maxChars) return text;
@@ -240,7 +266,10 @@ export function renderTranscript(
  * src/session-map.ts) fall back to their transcript rendering as one text
  * block.
  */
-export function renderDelta(newMessages: readonly Message[]): string | acp.ContentBlock[] {
+export function renderDelta(
+  newMessages: readonly Message[],
+  toolName: ToolNameFn = defaultToolName
+): string | acp.ContentBlock[] {
   if (newMessages.length === 0) return '';
   const blocks: acp.ContentBlock[] = [];
   const texts: string[] = [];
@@ -262,7 +291,7 @@ export function renderDelta(newMessages: readonly Message[]): string | acp.Conte
       }
     } else {
       allPlainUserText = false;
-      blocks.push({ type: 'text', text: renderTranscript([message]) });
+      blocks.push({ type: 'text', text: renderTranscript([message], { toolName }) });
     }
   }
   return allPlainUserText ? texts.join('\n\n') : blocks;
@@ -280,7 +309,7 @@ const IMITATED_TOOL_CALL_TEXT_PATTERN = /^[ \t]*\[tool [A-Za-z0-9_.-]+ \{/m;
  * bridge's own rendered marker format instead of calling tools.
  */
 const IMITATED_TRANSCRIPT_MARKER_PATTERN =
-  /^[ \t]*(?:>[ \t]*)*--- past tool (?:call|result) pi__[A-Za-z0-9_.-]+/m;
+  /^[ \t]*(?:>[ \t]*)*--- past tool (?:call|result) [A-Za-z0-9_.-]+/m;
 
 /**
  * Detects a dead turn (ADR-0010): the response contains no real `toolCall`

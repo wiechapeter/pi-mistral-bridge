@@ -59,6 +59,7 @@ const CONFIG: BridgeConfig = {
   discoveryTimeoutMs: 30_000,
   startupDiscoveryTimeoutMs: 30_000,
   modelRefreshIntervalMs: 600_000,
+  patchedVibe: false,
 };
 
 // The Pi model registered from the discovered API id; the alias is the

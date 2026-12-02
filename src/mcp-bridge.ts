@@ -109,6 +109,10 @@ export interface McpBridge {
   /** Per-session bearer token; required as `Authorization: Bearer <token>`. */
   readonly token: string;
   readonly serverName: string;
+  /** Prefix of the served tool names (`pi__`, or `''` in the patched mode, ADR-0017). */
+  readonly toolPrefix: string;
+  /** The name a Pi tool is served under (prefix, or the patched-mode alias, ADR-0017). */
+  exposedName(piToolName: string): string;
   readonly stats: BridgeStats;
   /** Replaces the served tool set (tools/list mirrors this). */
   setTools(tools: readonly BridgeTool[]): void;
@@ -138,6 +142,10 @@ export interface CreateMcpBridgeOptions {
   /** Quiet window for batching; default {@link DEFAULT_BATCH_WINDOW_MS}. */
   batchWindowMs?: number | undefined;
   serverName?: string | undefined;
+  /** Prefix of the served tool names; default {@link PI_TOOL_PREFIX} (ADR-0017: `''`). */
+  toolPrefix?: string | undefined;
+  /** Served name of a Pi tool; default `toolPrefix + name` (ADR-0017: reserved names aliased). */
+  exposedName?: ((piToolName: string) => string) | undefined;
   logger?: McpBridgeLogger | undefined;
 }
 
@@ -201,6 +209,8 @@ export async function createMcpBridge(options: CreateMcpBridgeOptions = {}): Pro
     toolPreTimeoutMs = DEFAULT_TOOL_PRE_TIMEOUT_MS,
     batchWindowMs = DEFAULT_BATCH_WINDOW_MS,
     serverName = DEFAULT_MCP_SERVER_NAME,
+    toolPrefix = PI_TOOL_PREFIX,
+    exposedName = (piToolName: string): string => `${toolPrefix}${piToolName}`,
     logger,
   } = options;
 
@@ -270,10 +280,10 @@ export async function createMcpBridge(options: CreateMcpBridgeOptions = {}): Pro
 
   function handleCallTool(name: unknown, args: unknown): Promise<CallToolResult> {
     const toolName = typeof name === 'string' ? name : '';
-    const piToolName = toolName.startsWith(PI_TOOL_PREFIX)
-      ? toolName.slice(PI_TOOL_PREFIX.length)
-      : '';
-    if (!piToolName || !currentTools.some((tool) => tool.name === piToolName)) {
+    const piToolName =
+      currentTools.find((tool) => toolName !== '' && exposedName(tool.name) === toolName)?.name ??
+      '';
+    if (!piToolName) {
       log('unknown_tool', { name: toolName || null });
       return Promise.resolve(
         textResult(
@@ -335,7 +345,7 @@ export async function createMcpBridge(options: CreateMcpBridgeOptions = {}): Pro
     );
     server.setRequestHandler(ListToolsRequestSchema, () => ({
       tools: currentTools.map((tool) => ({
-        name: `${PI_TOOL_PREFIX}${tool.name}`,
+        name: exposedName(tool.name),
         description: tool.description ?? '',
         inputSchema: toInputSchema(tool.parameters),
       })),
@@ -438,6 +448,8 @@ export async function createMcpBridge(options: CreateMcpBridgeOptions = {}): Pro
     url,
     token,
     serverName,
+    toolPrefix,
+    exposedName,
     stats,
     setTools(next: readonly BridgeTool[]): void {
       currentTools = [...next];

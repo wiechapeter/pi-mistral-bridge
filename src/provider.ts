@@ -35,7 +35,8 @@
  * - A quota failure is reported to Pi through the `onResponse` stream option
  *   (status 429, empty headers, bounded wait) before the terminal error event.
  */
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as acp from '@agentclientprotocol/sdk';
 import {
@@ -89,12 +90,21 @@ import {
 } from './session-map.ts';
 import {
   HISTORY_PREAMBLE,
+  historyPreamble,
   findImitatedToolCallText,
   renderDelta,
   renderTranscript,
 } from './transcript.ts';
 import { renderToolGuide } from './tool-guide.ts';
-import type { BridgeMcpServer, ThinkingOverride } from './vibe-protocol.ts';
+import {
+  PI_TOOL_PREFIX,
+  patchedToolName,
+  type BridgeMcpServer,
+  type ThinkingOverride,
+} from './vibe-protocol.ts';
+
+/** ADR-0017: Vibe's MCP tool timeout exceeds the bridge's pre-timeout by this much. */
+const PATCHED_TIMEOUT_MARGIN_SEC = 30;
 
 /** Options of {@link MistralProvider}. */
 export interface MistralProviderOptions {
@@ -271,6 +281,8 @@ export class MistralProvider {
   private aliasByApiId: ReadonlyMap<string, string>;
   private bridge: McpBridge | null = null;
   private pool: VibeProcessPool | null = null;
+  /** ADR-0017: private directory of the system-prompt files (patched mode), removed on dispose. */
+  private promptDir: string | null = null;
   /**
    * One memoized in-flight resource creation: concurrent first calls share it,
    * so a racing second `ensureResources` can never leak a second bridge/pool.
@@ -348,7 +360,13 @@ export class MistralProvider {
   private bridgeServer(): BridgeMcpServer {
     const bridge = this.bridge;
     if (!bridge) throw new Error('internal error: bridge not created');
-    return { name: bridge.serverName, url: bridge.url, token: bridge.token };
+    return {
+      name: bridge.serverName,
+      url: bridge.url,
+      token: bridge.token,
+      // a test double may not carry it: the default `pi__` then applies
+      ...(bridge.toolPrefix !== undefined ? { toolPrefix: bridge.toolPrefix } : {}),
+    };
   }
 
   /** Creates the per-Pi-session bridge + process pool if absent (lazy). */
@@ -392,6 +410,8 @@ export class MistralProvider {
     const createBridge = this.options.createBridge ?? createMcpBridge;
     this.bridge = await createBridge({
       toolPreTimeoutMs: config.toolPreTimeoutMs,
+      // ADR-0017: the patched Vibe serves Pi's tools under their own names
+      ...(config.patchedVibe ? { toolPrefix: '', exposedName: patchedToolName } : {}),
       ...this.options.bridgeOptions,
       logger,
     });
@@ -406,7 +426,32 @@ export class MistralProvider {
       logDir,
       spawnChild: this.options.spawnChild,
       onAnomaly: this.options.onAnomaly,
+      // ADR-0017: Vibe's MCP timeout sits just above the bridge's own, so the
+      // bridge answers a lost call first
+      patched: config.patchedVibe
+        ? { toolTimeoutSec: Math.ceil(config.toolPreTimeoutMs / 1000) + PATCHED_TIMEOUT_MARGIN_SEC }
+        : undefined,
     });
+  }
+
+  /**
+   * ADR-0017: Pi's system prompt as a file the patched vibe-acp reads at
+   * session creation, named by its hash, in a private directory removed on
+   * dispose. Same prompt, same file: the pool keys processes on the name.
+   */
+  private systemPromptFile(systemPrompt: string, tools: readonly Tool[]): string {
+    // a tool Vibe reserves the name of is served under an alias: say so once
+    const renamed = tools
+      .filter((tool) => patchedToolName(tool.name) !== tool.name)
+      .map((tool) => `- \`${tool.name}\` is called \`${patchedToolName(tool.name)}\` here.`);
+    const text =
+      renamed.length === 0
+        ? systemPrompt
+        : `${systemPrompt}\n\n## Tool names in this session\n\n${renamed.join('\n')}\n`;
+    this.promptDir ??= mkdtempSync(join(tmpdir(), 'pi-mistral-bridge-'));
+    const file = join(this.promptDir, `system-${hashText(text).slice(0, 16)}.md`);
+    writeFileSync(file, text, { encoding: 'utf-8', mode: 0o600 });
+    return file;
   }
 
   /** `session_start`: a fresh Pi session gets a fresh bridge + pool. */
@@ -424,6 +469,8 @@ export class MistralProvider {
     this.resourcesPromise = null;
     if (pool) await pool.dispose().catch(() => {});
     if (bridge) await bridge.close().catch(() => {});
+    if (this.promptDir !== null) rmSync(this.promptDir, { recursive: true, force: true });
+    this.promptDir = null;
   }
 
   /** `session_shutdown`: no orphaned processes, sockets, or hanging streams (AGENTS.md §15). */
@@ -569,7 +616,9 @@ export class MistralProvider {
       const live = this.live.get(key);
       if (live && live.prompt.isSettled && !live.session.dirty) {
         // same ACP session, only the new message(s) as the next prompt
-        const input = renderDelta(decision.newMessages);
+        const input = renderDelta(decision.newMessages, (name) =>
+          (this.bridge as McpBridge).exposedName(name)
+        );
         const prompt = live.session.prompt(input);
         this.startTurn(key, state, live.session, prompt, context.messages, stream, model, options);
         return;
@@ -628,7 +677,12 @@ export class MistralProvider {
     state.acpSessionId = null;
     state.pendingToolBatch = null;
     state.dirty = false;
-    const proc = await pool.get(modelAlias, thinking);
+    const patched = this.options.config.patchedVibe;
+    const proc = await pool.get(
+      modelAlias,
+      thinking,
+      patched ? this.systemPromptFile(systemPrompt, tools) : undefined
+    );
     const session = await proc.newSession({
       cwd: this.options.cwd,
       mcpServer: this.bridgeServer(),
@@ -639,14 +693,22 @@ export class MistralProvider {
     state.modelAlias = modelAlias;
     state.thinking = thinking?.level ?? null;
     state.systemPromptDigest = hashText(systemPrompt);
-    const transcript = renderTranscript(context.messages);
+    const toolPrefix = bridge.toolPrefix ?? PI_TOOL_PREFIX;
+    const transcript = renderTranscript(context.messages, {
+      toolName: (name) => bridge.exposedName(name),
+    });
     // Frame the rebuilt history as a read-only log (HISTORY_PREAMBLE) so the
     // model does not imitate the past-tool-call records as text (real-run
     // finding after an abort-triggered rebuild, ADR-0003; record shape and
     // detection per ADR-0010).
-    // ADR-0016: name the programmatic path of every Pi tool before the history
-    const toolGuide = renderToolGuide(tools, bridge.serverName);
-    const promptText = [systemPrompt, toolGuide, HISTORY_PREAMBLE, transcript]
+    // ADR-0016: name the programmatic path of every Pi tool before the history.
+    // ADR-0017: the patched Vibe already has Pi's system prompt as its own and
+    // Pi's tools as direct tools, so the prompt is the history alone.
+    const promptText = (
+      patched
+        ? [historyPreamble(toolPrefix), transcript]
+        : [systemPrompt, renderToolGuide(tools, bridge.serverName), HISTORY_PREAMBLE, transcript]
+    )
       .filter((part) => part.length > 0)
       .join('\n\n');
     let prompt: AcpPrompt;

@@ -110,6 +110,8 @@ export interface FakeBehavior {
   sessionId?: string | undefined;
   /** The `model` config-option entries of `session/new` (alias = value, API id = description). */
   modelOptions?: acp.SessionConfigSelectOption[] | undefined;
+  /** `_meta` of the initialize response (the patched Vibe marks itself there, ADR-0017). */
+  initializeMeta?: Record<string, unknown> | undefined;
 }
 
 /** Default `model` config-option entries (tests may use model literals freely, AGENTS.md §9). */
@@ -156,6 +158,7 @@ export function startFakeAgent(opts: FakeAgentOptions): FakeAgent {
           sessionCapabilities: { list: {}, fork: {}, close: {} },
         },
         agentInfo: { name: 'fake-vibe', title: 'Fake Vibe', version: '0.0.0-test' },
+        ...(behavior.initializeMeta ? { _meta: behavior.initializeMeta } : {}),
       };
     })
     .onRequest(acp.AGENT_METHODS.session_new, async ({ params }) => {

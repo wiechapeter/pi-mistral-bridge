@@ -27,7 +27,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Usage } from '@earendil-works/pi-ai';
@@ -48,6 +48,8 @@ import {
   NEVER_SET_ENV_KEYS,
   sanitizeInheritedEnv,
   type BridgeMcpServer,
+  type PatchedVibeParams,
+  PI_BRIDGE_PATCH_META_KEY,
   type ThinkingOverride,
 } from './vibe-protocol.ts';
 
@@ -315,6 +317,17 @@ function mapUsageUpdate(update: acp.UsageUpdate): {
 
 // ------------------------------------------------------------- event mapping
 
+/** True when an `initialize` result carries the patched Vibe's marker (ADR-0017). */
+export function reportsPiBridgePatch(result: unknown): boolean {
+  if (typeof result !== 'object' || result === null) return false;
+  const meta = (result as { _meta?: unknown })._meta;
+  return (
+    typeof meta === 'object' &&
+    meta !== null &&
+    (meta as Record<string, unknown>)[PI_BRIDGE_PATCH_META_KEY] !== undefined
+  );
+}
+
 /**
  * A tool call is a bridge (Pi) tool iff its `_meta.tool_name` starts with the
  * bridge server's own `mcp_<server>.pi__` prefix — the exact form vibe-acp
@@ -339,12 +352,13 @@ function mapUsageUpdate(update: acp.UsageUpdate): {
  */
 export function isBridgeToolName(
   toolName: unknown,
-  mcpServerName: string | undefined
+  mcpServerName: string | undefined,
+  toolPrefix?: string
 ): toolName is string {
   return (
     typeof toolName === 'string' &&
     mcpServerName !== undefined &&
-    toolName.startsWith(buildBridgeToolMetaPrefix(mcpServerName))
+    toolName.startsWith(buildBridgeToolMetaPrefix(mcpServerName, toolPrefix))
   );
 }
 
@@ -714,7 +728,8 @@ export class AcpSession {
         // ignored for Pi mapping. The enabled read_file builtin may execute
         // inside Vibe (ADR-0011), but it stays off the Pi stream: Pi would
         // try to execute an unknown tool (ADR-0002, ADR-0003).
-        if (!isBridgeToolName(toolName, this.process.mcpServerName)) return null;
+        if (!isBridgeToolName(toolName, this.process.mcpServerName, this.process.mcpToolPrefix))
+          return null;
         return {
           type: 'tool_call',
           toolCall: {
@@ -730,7 +745,10 @@ export class AcpSession {
       case 'tool_call_update': {
         const info = this.toolCalls.get(update.toolCallId);
         if (!info) return null;
-        if (!this.mapAllToolCalls && !isBridgeToolName(info.toolName, this.process.mcpServerName))
+        if (
+          !this.mapAllToolCalls &&
+          !isBridgeToolName(info.toolName, this.process.mcpServerName, this.process.mcpToolPrefix)
+        )
           return null;
         const name = this.mapAllToolCalls
           ? typeof info.toolName === 'string'
@@ -782,6 +800,11 @@ export interface VibeAcpProcessOptions {
   modelAlias?: string | undefined;
   /** The thinking level this process runs at, as a `VIBE_MODELS` entry (ADR-0015). */
   thinking?: ThinkingOverride | undefined;
+  /**
+   * The patched mode (fork, ADR-0017): its env switches are set, and the
+   * child must report {@link PI_BRIDGE_PATCH_META_KEY} in `initialize`.
+   */
+  patched?: PatchedVibeParams | undefined;
   vibeAcpPath: string;
   cwd?: string | undefined;
   /**
@@ -841,6 +864,8 @@ export class VibeAcpProcess {
   readonly modelAlias: string | undefined;
   /** Name of the bridge MCP server this process was spawned with, if any. */
   readonly mcpServerName: string | undefined;
+  /** Prefix of the bridge's served tool names (ADR-0017); `undefined` = `pi__`. */
+  readonly mcpToolPrefix: string | undefined;
   readonly child: VibeChildProcess;
   readonly abortWatchdogMs: number;
   alive = true;
@@ -863,6 +888,7 @@ export class VibeAcpProcess {
   ) {
     this.modelAlias = options.modelAlias;
     this.mcpServerName = options.mcpServer?.name;
+    this.mcpToolPrefix = options.mcpServer?.toolPrefix;
     this.child = child;
     this.conn = conn;
     this.ctx = conn.agent;
@@ -886,6 +912,7 @@ export class VibeAcpProcess {
         modelAlias: options.modelAlias,
         mcpServer: options.mcpServer,
         thinking: options.thinking,
+        patched: options.patched,
       })
     );
     // Real invariant (AGENTS.md §14): the bridge never SETS a
@@ -963,7 +990,7 @@ export class VibeAcpProcess {
       try {
         // Honest client identification (AGENTS.md §14); no fs/terminal/elicitation
         // capabilities, so Vibe never calls back into us beyond permissions.
-        await proc.request('initialize', {
+        const init = await proc.request('initialize', {
           protocolVersion: acp.PROTOCOL_VERSION,
           clientInfo: acpClientInfo(),
           clientCapabilities: {
@@ -971,6 +998,15 @@ export class VibeAcpProcess {
             terminal: false,
           },
         });
+        // ADR-0017: a stock vibe-acp ignores every patched switch, and Pi's
+        // tools would then be programmatic functions the prompt never names.
+        if (options.patched !== undefined && !reportsPiBridgePatch(init)) {
+          throw new Error(
+            `mistral-bridge: "patchedVibe" is set, but ${options.vibeAcpPath} is not the pi-bridge ` +
+              `patched Vibe (no "${PI_BRIDGE_PATCH_META_KEY}" in its initialize response). Point ` +
+              `"vibeAcpPath" at the patched install, or unset "patchedVibe".`
+          );
+        }
       } catch (error) {
         await proc.terminate('initialize-failed').catch(() => {
           // the original error matters more
@@ -1071,7 +1107,8 @@ export class VibeAcpProcess {
   ): acp.RequestPermissionResponse {
     const session = this.sessions.get(params.sessionId);
     const info = session?.toolCallInfo(params.toolCall.toolCallId);
-    const bridge = info !== undefined && isBridgeToolName(info.toolName, this.mcpServerName);
+    const bridge =
+      info !== undefined && isBridgeToolName(info.toolName, this.mcpServerName, this.mcpToolPrefix);
     const wantedId = bridge ? PERMISSION_OPTION_ALLOW_ONCE : PERMISSION_OPTION_REJECT_ONCE;
     const wantedKind: acp.PermissionOptionKind = bridge ? 'allow_once' : 'reject_once';
     const option =
@@ -1170,6 +1207,11 @@ export interface VibeProcessPoolOptions {
   onAnomaly?: ((message: string) => void) | undefined;
   /** Passed to every spawned process; AskVibe pools install the ADR-0004 handler here. */
   permissionHandler?: VibeAcpProcessOptions['permissionHandler'];
+  /**
+   * The patched mode (fork, ADR-0017) for every process of this pool; the
+   * system-prompt file is per {@link VibeProcessPool.get} call.
+   */
+  patched?: Omit<PatchedVibeParams, 'systemPromptFile'> | undefined;
 }
 
 interface PoolEntry {
@@ -1219,10 +1261,19 @@ export class VibeProcessPool {
    * {@link DEFAULT_MODEL_POOL_KEY} entry — a process on Vibe's own default
    * model (no `VIBE_ACTIVE_MODEL`), used by the AskVibe pool (ADR-0004/0007).
    */
-  async get(modelAlias: string | undefined, thinking?: ThinkingOverride): Promise<VibeAcpProcess> {
+  async get(
+    modelAlias: string | undefined,
+    thinking?: ThinkingOverride,
+    systemPromptFile?: string
+  ): Promise<VibeAcpProcess> {
     // the thinking level is fixed per process (ADR-0015), so it is part of the key
     const base = modelAlias ?? DEFAULT_MODEL_POOL_KEY;
-    const key = thinking ? `${base}@thinking=${thinking.level}` : base;
+    const withThinking = thinking ? `${base}@thinking=${thinking.level}` : base;
+    // ADR-0017: the system prompt is fixed per process too (a file named by its hash)
+    const key =
+      systemPromptFile !== undefined
+        ? `${withThinking}@sp=${basename(systemPromptFile)}`
+        : withThinking;
     if (this.disposed) throw new AcpClientError('protocol', 'VibeProcessPool is disposed');
     const existing = this.entries.get(key);
     if (existing) {
@@ -1234,7 +1285,8 @@ export class VibeProcessPool {
     }
     // Concurrent gets of the same key share one in-flight spawn, so a
     // racing second `entries.set` can never orphan the first child.
-    const proc = await (this.pending.get(key) ?? this.startPending(key, modelAlias, thinking));
+    const proc = await (this.pending.get(key) ??
+      this.startPending(key, modelAlias, thinking, systemPromptFile));
     if (this.disposed) {
       // dispose() ran while the start was in flight: never register into a
       // disposed pool — terminate the fresh child and fail (AGENTS.md §15).
@@ -1260,11 +1312,16 @@ export class VibeProcessPool {
   private startPending(
     key: string,
     modelAlias: string | undefined,
-    thinking: ThinkingOverride | undefined
+    thinking: ThinkingOverride | undefined,
+    systemPromptFile: string | undefined
   ): Promise<VibeAcpProcess> {
     const p = VibeAcpProcess.start({
       modelAlias,
       thinking,
+      patched:
+        this.options.patched !== undefined
+          ? { ...this.options.patched, systemPromptFile }
+          : undefined,
       vibeAcpPath: this.options.vibeAcpPath,
       cwd: this.options.cwd,
       mcpServer: this.options.mcpServer,

@@ -37,6 +37,12 @@ export const DEFAULT_TOOL_PRE_TIMEOUT_MS = 55_000;
 /** The hard per-turn budget on Vibe 3.1.4; a pre-timeout above it is a config error. */
 export const VIBE_TURN_BUDGET_MS = 60_000;
 /**
+ * ADR-0017 (fork): with the patched Vibe, Pi's tools are direct tools without
+ * the 60 s program budget, so the pre-timeout only guards a lost call. One hour
+ * leaves long builds and test runs to Pi's own tool timeouts.
+ */
+export const PATCHED_DEFAULT_TOOL_PRE_TIMEOUT_MS = 60 * 60 * 1000;
+/**
  * T3 abort watchdog: after `session/cancel`, a pending prompt that does not
  * resolve within this time kills the `vibe-acp` child (a pending
  * `session/request_permission` makes `session/cancel` hang on Vibe 3.1.4 —
@@ -88,6 +94,12 @@ export interface BridgeConfig {
   discoveryTimeoutMs: number;
   startupDiscoveryTimeoutMs: number;
   modelRefreshIntervalMs: number;
+  /**
+   * ADR-0017 (fork): `vibeAcpPath` points at the pi-bridge patched Vibe, so Pi's
+   * tools are direct tools under their own names and Pi's system prompt is
+   * Vibe's. The bridge refuses a vibe-acp that does not report the patch.
+   */
+  patchedVibe: boolean;
 }
 
 export interface LoadConfigOptions {
@@ -136,6 +148,9 @@ interface ConfigDraft {
   debug?: boolean;
   processIdleTimeoutMs?: number;
   toolPreTimeoutMs?: number;
+  /** The file that set {@link toolPreTimeoutMs}, for the merged 60 s check. */
+  toolPreTimeoutPath?: string;
+  patchedVibe?: boolean;
   abortWatchdogMs?: number;
   discoveryTimeoutMs?: number;
   startupDiscoveryTimeoutMs?: number;
@@ -204,15 +219,15 @@ function applyLayer(
         break;
       }
       case 'toolPreTimeoutMs': {
-        const ms = requirePositiveMs(path, key, value);
-        if (ms > VIBE_TURN_BUDGET_MS) {
-          throw new Error(
-            `mistral-bridge.json at ${path}: "toolPreTimeoutMs" must not exceed ` +
-              `${VIBE_TURN_BUDGET_MS} ms — Vibe ${'3.1.4'} enforces a hard 60 s per-turn budget ` +
-              `(ADR-0006), got ${ms}`
-          );
-        }
-        draft.toolPreTimeoutMs = ms;
+        // the 60 s bound depends on patchedVibe, which another layer may set:
+        // checked once both layers are merged (loadConfig)
+        draft.toolPreTimeoutMs = requirePositiveMs(path, key, value);
+        draft.toolPreTimeoutPath = path;
+        break;
+      }
+      case 'patchedVibe': {
+        if (typeof value !== 'boolean') fail(path, key, 'a boolean', value);
+        draft.patchedVibe = value;
         break;
       }
       case 'askVibe': {
@@ -291,12 +306,24 @@ export function loadConfig(cwd: string, options: LoadConfigOptions = {}): Bridge
     },
     debug: draft.debug ?? false,
     processIdleTimeoutMs: draft.processIdleTimeoutMs ?? DEFAULT_PROCESS_IDLE_TIMEOUT_MS,
-    toolPreTimeoutMs: draft.toolPreTimeoutMs ?? DEFAULT_TOOL_PRE_TIMEOUT_MS,
+    toolPreTimeoutMs:
+      draft.toolPreTimeoutMs ??
+      (draft.patchedVibe === true
+        ? PATCHED_DEFAULT_TOOL_PRE_TIMEOUT_MS
+        : DEFAULT_TOOL_PRE_TIMEOUT_MS),
     abortWatchdogMs: draft.abortWatchdogMs ?? DEFAULT_ABORT_WATCHDOG_MS,
     discoveryTimeoutMs: draft.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS,
     startupDiscoveryTimeoutMs:
       draft.startupDiscoveryTimeoutMs ?? DEFAULT_STARTUP_DISCOVERY_TIMEOUT_MS,
     modelRefreshIntervalMs: draft.modelRefreshIntervalMs ?? DEFAULT_MODEL_REFRESH_INTERVAL_MS,
+    patchedVibe: draft.patchedVibe ?? false,
   };
+  if (!config.patchedVibe && config.toolPreTimeoutMs > VIBE_TURN_BUDGET_MS) {
+    throw new Error(
+      `mistral-bridge.json at ${draft.toolPreTimeoutPath ?? globalPath}: "toolPreTimeoutMs" must not exceed ` +
+        `${VIBE_TURN_BUDGET_MS} ms — Vibe ${'3.1.4'} enforces a hard 60 s per-turn budget ` +
+        `(ADR-0006), got ${config.toolPreTimeoutMs}; only a patched Vibe ("patchedVibe": true) lifts it`
+    );
+  }
   return deepFreeze(config);
 }
