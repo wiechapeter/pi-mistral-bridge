@@ -29,6 +29,7 @@ ADRs record architecture decisions as they were made. Rules (AGENTS.md §12):
 | [0013](0013-bridge-anomalies-to-content-free-log-and-ui.md) | Bridge anomalies go to a content-free log and Pi's UI, not stderr | Proposed | — |
 | [0014](0014-usage-total-tokens-is-the-context-reading.md) | `usage.totalTokens` carries the ACP context reading, not Vibe's session sum | Proposed | — |
 | [0015](0015-thinking-level-per-process-via-vibe-models.md) | Thinking level per process via `VIBE_MODELS` (extends ADR-0007) | Proposed | — |
+| [0016](0016-rebuild-prompt-names-pi-tool-paths.md) | The rebuild prompt names the path of every Pi tool (extends ADR-0002/0006) | Proposed | — |
 
 ## Template
 
