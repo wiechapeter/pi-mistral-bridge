@@ -30,6 +30,7 @@ ADRs record architecture decisions as they were made. Rules (AGENTS.md §12):
 | [0014](0014-usage-total-tokens-is-the-context-reading.md) | `usage.totalTokens` carries the ACP context reading, not Vibe's session sum | Proposed | — |
 | [0015](0015-thinking-level-per-process-via-vibe-models.md) | Thinking level per process via `VIBE_MODELS` (extends ADR-0007) | Proposed | — |
 | [0016](0016-rebuild-prompt-names-pi-tool-paths.md) | The rebuild prompt names the path of every Pi tool (extends ADR-0002/0006) | Proposed | — |
+| [0017](0017-patched-vibe-mode.md) | Patched-Vibe mode (fork only; departs from AGENTS §14) | Accepted (fork) | — |
 
 ## Template
 

@@ -1,5 +1,13 @@
 # pi-mistral-bridge
 
+> **This is a fork** (`wiechapeter/pi-mistral-bridge`, branch `patched-vibe`) of
+> [ANierbeck/pi-mistral-bridge](https://github.com/ANierbeck/pi-mistral-bridge).
+> On top of upstream `main` it carries the usage fix of upstream PR #28, Vibe's
+> thinking levels in Pi (ADR-0015), a tool guide for stock Vibe (ADR-0016), and
+> an optional **patched-Vibe mode** (ADR-0017, [below](#patched-vibe-mode-fork-only)).
+> The patched mode breaks upstream's rule never to patch Vibe (AGENTS.md §14),
+> so it stays in this fork.
+
 ## What this is — and what it is not
 
 **What it is.** A [Pi](https://github.com/earendil-works/pi) extension that
@@ -202,6 +210,7 @@ ignored; invalid values are a hard error that names the file and the key.
 | `discoveryTimeoutMs`    | `30000`       | Timeout for the short-lived discovery `vibe-acp` process that reads the model list at startup.                                                                             |
 | `startupDiscoveryTimeoutMs` | `10000`   | How long the extension factory waits for the first model discovery before Pi continues startup anyway (quiet warning; the discovery keeps running in the background, so the models still appear once it finishes). |
 | `modelRefreshIntervalMs`| `1800000`     | Background refresh interval for the model list; when the list changes, the provider is re-registered with the full new list.                                              |
+| `patchedVibe`           | `false`       | Fork only (ADR-0017): `vibeAcpPath` is the pi-bridge patched Vibe. Pi's tools become direct tools under their own names, and Pi's system prompt replaces Vibe's. The default `toolPreTimeoutMs` becomes `3600000`, and the 60 s limit no longer applies. The bridge refuses a `vibe-acp` that does not report the patch. |
 
 Example:
 
@@ -215,6 +224,49 @@ Example:
 
 The bridge never writes to Pi-owned files (`models.json`, `settings.json`) or
 to anything under Vibe's own directory.
+
+## Patched-Vibe mode (fork only)
+
+On stock Vibe 3.2.0, Pi's tools reach the model only as programmatic functions
+inside `run_typescript`, under a 60 s budget, beside Vibe's own denied `bash`,
+`write_file` and `edit`. A 75-line patch to Vibe, gated by env switches, changes
+that for the bridge's processes only:
+
+- Pi's tools are direct tools under their own names (`bash`, `read`, `write`, …).
+  `edit` becomes `pi_edit`, because Vibe's core reserves that name. The system
+  prompt says so.
+- Vibe's own file, shell, programmatic, subagent and skill tools are gone, and
+  so is its stock guidance. Pi's system prompt becomes Vibe's system prompt.
+- A tool call may run as long as `toolPreTimeoutMs` (default one hour).
+
+Measured (pi 1.7.0; `zai-glm-5-3` and `deepseek-v4-1-flash-1017`):
+
+- **Context:** the first turn's context fell from about 10.4k to about 5.4k tokens.
+- **Tool calls:** every call was a direct Pi tool call.
+- **Long calls:** a 75 s `sleep` completed.
+- **Sandbox:** bwrap still applied, because a write outside the project failed
+  with "Read-only file system".
+
+Billing is unchanged: the patched build is the same `vibe-acp` with the same
+entrypoint and request metadata.
+
+The patch and its installer live in the pi_extensions repo, under
+`vibe/pi-bridge-patch/`:
+
+```bash
+vibe/pi-bridge-patch/install-patched-vibe.sh          # → ~/.local/share/vibe-pi-bridge
+vibe/pi-bridge-patch/install-patched-vibe.sh --check  # verify an install
+```
+
+The installer builds a separate venv pinned to `mistral-vibe==3.2.0`. It never
+touches your own Vibe or `~/.vibe`, and it fails if the patch does not apply.
+Then set:
+
+```json
+{ "vibeAcpPath": "~/.local/share/vibe-pi-bridge/bin/vibe-acp", "patchedVibe": true }
+```
+
+(The path must be absolute; `~` is not expanded.)
 
 ## Security notes
 
